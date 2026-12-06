@@ -1,7 +1,8 @@
 import { MODULE_BY_KEY } from '@/data/modules'
-import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
+import { allRows, listRows, refreshRows, resetRows, saveRows } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
+import type { ActionContext, ActionEffect } from '@/domain/hooks'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -50,11 +51,13 @@ export function createEntry(key: string, values: Record<string, string>): Action
 
 export function runAction(key: string, id: number, action: string): ActionResult {
   const meta = moduleMeta(key)
-  const target = domainFor(key).actionTarget(action)
+  const domain = domainFor(key)
+  const target = domain.actionTarget(action)
   if (!target) {
     return { ok: false, message: `${meta.entity}没有登记「${action}」这个动作` }
   }
-  const rows = listRows(key)
+  // 重读最新数据再判定：两页同时提交时，后到的请求能看到先到的已写结果。
+  const rows = refreshRows(key)
   const index = rows.findIndex((row) => Number(row.id) === id)
   if (index < 0) {
     return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
@@ -66,9 +69,19 @@ export function runAction(key: string, id: number, action: string): ActionResult
       return { ok: false, message: hold.message }
     }
   }
+  const ctx: ActionContext = { module: key, rowsOf: (moduleKey) => refreshRows(moduleKey) }
+  const guard = domain.guardAction?.(action, rows[index], ctx) ?? null
+  if (guard && !guard.allow) {
+    return { ok: false, message: guard.message ?? `${meta.entity}不允许执行「${action}」` }
+  }
+  if (guard?.noop) {
+    // 幂等空操作：这笔已生效过，重复提交只生效一次，直接按成功返回。
+    return { ok: true, message: guard.message ?? `${meta.entity}「${action}」已生效过，重复提交不再写入` }
+  }
   const lastStatus = meta.statuses[meta.statuses.length - 1]
   const updated: EntryRow = {
     ...rows[index],
+    ...(guard?.patch ?? {}),
     status: target,
     pending: target !== lastStatus && target !== '已确认',
     abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
@@ -76,7 +89,32 @@ export function runAction(key: string, id: number, action: string): ActionResult
   const next = [...rows]
   next[index] = updated
   saveRows(key, next)
-  return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
+  // 领域声明的跨模块回写（如转运确认回写伤员台账），同样由这里统一落盘。
+  applyEffects(domain.afterAction?.(action, updated, ctx) ?? [])
+  const notice = guard?.notice ? `；${guard.notice}` : ''
+  return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」${notice}` }
+}
+
+function applyEffects(effects: ActionEffect[]): void {
+  const byModule = new Map<string, ActionEffect[]>()
+  for (const effect of effects) {
+    const list = byModule.get(effect.module) ?? []
+    list.push(effect)
+    byModule.set(effect.module, list)
+  }
+  for (const [moduleKey, list] of byModule) {
+    const rows = refreshRows(moduleKey)
+    let changed = false
+    const next = rows.map((row) => {
+      const hit = list.find((effect) => Number(effect.id) === Number(row.id))
+      if (!hit) return row
+      changed = true
+      return { ...row, ...hit.patch }
+    })
+    if (changed) {
+      saveRows(moduleKey, next)
+    }
+  }
 }
 
 export function resetModule(key: string): PageResult {
